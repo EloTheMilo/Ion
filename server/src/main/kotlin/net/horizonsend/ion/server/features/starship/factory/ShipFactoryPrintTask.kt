@@ -18,7 +18,6 @@ import net.horizonsend.ion.common.utils.text.toCreditComponent
 import net.horizonsend.ion.server.IonServer
 import net.horizonsend.ion.server.configuration.ConfigurationFiles
 import net.horizonsend.ion.server.core.registration.registries.CustomBlockRegistry.Companion.customBlock
-import net.horizonsend.ion.server.features.custom.blocks.filter.ItemFilterBlock
 import net.horizonsend.ion.server.features.multiblock.MultiblockEntities
 import net.horizonsend.ion.server.features.multiblock.entity.task.MultiblockEntityTask
 import net.horizonsend.ion.server.features.multiblock.entity.type.LegacyMultiblockEntity
@@ -29,17 +28,12 @@ import net.horizonsend.ion.server.features.multiblock.type.shipfactory.AdvancedS
 import net.horizonsend.ion.server.features.multiblock.type.shipfactory.ShipFactoryEntity
 import net.horizonsend.ion.server.features.multiblock.type.shipfactory.ShipFactoryGui
 import net.horizonsend.ion.server.features.multiblock.type.shipfactory.ShipFactorySettings
-import net.horizonsend.ion.server.features.nations.gui.item
 import net.horizonsend.ion.server.features.starship.factory.StarshipFactories.missingMaterialsCache
 import net.horizonsend.ion.server.features.starship.factory.integration.ShipFactoryIntegration
 import net.horizonsend.ion.server.features.transport.NewTransport
 import net.horizonsend.ion.server.features.transport.filters.FilterData
 import net.horizonsend.ion.server.features.transport.items.util.ItemReference
-import net.horizonsend.ion.server.features.transport.manager.ChunkTransportManager
 import net.horizonsend.ion.server.features.transport.manager.extractors.ExtractorManager
-import net.horizonsend.ion.server.features.transport.manager.holders.ChunkCacheHolder
-import net.horizonsend.ion.server.features.transport.nodes.cache.ItemTransportCache
-import net.horizonsend.ion.server.features.world.chunk.IonChunk
 import net.horizonsend.ion.server.miscellaneous.registrations.CreditPrintBlackList
 import net.horizonsend.ion.server.miscellaneous.registrations.ShipFactoryMaterialCosts
 import net.horizonsend.ion.server.miscellaneous.registrations.persistence.NamespacedKeys
@@ -65,16 +59,15 @@ import org.bukkit.Material
 import org.bukkit.block.Banner
 import org.bukkit.block.Sign
 import org.bukkit.block.TileState
-import org.bukkit.block.Vault
 import org.bukkit.block.data.BlockData
 import org.bukkit.block.data.Waterlogged
 import org.bukkit.entity.Player
 import org.bukkit.event.block.BlockPlaceEvent
 import org.bukkit.inventory.EquipmentSlot
 import org.bukkit.inventory.ItemStack
-import org.bukkit.persistence.PersistentDataContainer
 import java.util.Collections
 import java.util.IdentityHashMap
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.AtomicInteger
 
 class ShipFactoryPrintTask(
@@ -90,6 +83,8 @@ class ShipFactoryPrintTask(
 
 	/** Counts of missing materials */
 	private val missingMaterials = mutableMapOf<PrintItem, AtomicInteger>()
+
+	private val referencesMarkedForRemoval = mutableMapOf<ItemReference, AtomicInteger>()
 
 	/** Total number of blocks that were skipped due to obstruction */
 	private var skippedBlocks = 0
@@ -131,9 +126,10 @@ class ShipFactoryPrintTask(
 
 	/** Prevents multiple ticks from running concurrently, this might happen if a large blueprint is being done, and the execution takes more than 5 ms */
 	private var isTicking = false
+	private var isWaitingForIntegration = false
 
 	override fun tick() {
-		if (isTicking) return
+		if (isTicking || isWaitingForIntegration) return
 
 		isTicking = true
 		try {
@@ -243,6 +239,42 @@ class ShipFactoryPrintTask(
 		// If the total number of skipped blocks and printed blocks equals the size of the block queue, it is
 		val hasFinished = blockQueue.isEmpty() || (startBlocks - (skippedBlocks + printedBlocks) == 0)
 
+		val transactionFutures = try {
+			integration.map { it.commitTransaction(this) }
+		} catch (exception: Throwable) {
+			IonServer.slF4JLogger.error("Failed to start ship factory integration transactions", exception)
+			isWaitingForIntegration = true
+			Tasks.sync {
+				try {
+					finishTick(toPrint, tickCredits, hasFinished, toPrint.toSet())
+				} finally {
+					isWaitingForIntegration = false
+				}
+			}
+			return
+		}
+
+		isWaitingForIntegration = true
+		CompletableFuture.allOf(*transactionFutures.toTypedArray()).whenComplete { _, exception ->
+			Tasks.sync {
+				try {
+					val failures = if (exception == null) {
+						transactionFutures.flatMapTo(mutableSetOf()) { it.join() }
+					} else {
+						IonServer.slF4JLogger.error("Ship factory integration transaction failed", exception)
+						toPrint.toSet()
+					}
+					finishTick(toPrint, tickCredits, hasFinished, failures)
+				} catch (finishException: Throwable) {
+					IonServer.slF4JLogger.error("Failed to finish ship factory tick", finishException)
+				} finally {
+					isWaitingForIntegration = false
+				}
+			}
+		}
+	}
+
+	private fun finishTick(toPrint: List<BlockKey>, tickCredits: Double, hasFinished: Boolean, consumptionFailures: Set<BlockKey>) {
 		// Premature failure condition - out of materials
 		if (toPrint.isEmpty() && !hasFinished) {
 			if (missingMaterials.isNotEmpty()) {
@@ -258,11 +290,15 @@ class ShipFactoryPrintTask(
 			entity.disable()
 		}
 
-		val consumptionFailures = integration.flatMapTo(mutableSetOf()) { it.commitTransaction(this) }
+		val iterator = referencesMarkedForRemoval.iterator()
+		while (iterator.hasNext()) {
+			val reference = iterator.next()
+			reference.key.inventory.getItem(reference.key.index)?.subtract(reference.value.get())
 
-		Tasks.sync {
-			printBlocks(toPrint.minus(consumptionFailures), tickCredits)
+			iterator.remove()
 		}
+
+		printBlocks(toPrint.minus(consumptionFailures), tickCredits)
 
 		if (hasFinished) {
 			if (missingMaterials.isNotEmpty()) {
@@ -486,19 +522,29 @@ class ShipFactoryPrintTask(
 			return items
 		}
 
-		/**
-		 * consumeItemFromReferences causes exceptions if it is run async due to setItem().
-		 *
-		 * I believe it occurs if a hopper block is a reference. The exception indicates that a BlockPhysicsUpdate
-		 * was caused, which must be called synchronously. The particular exception that I am looking at calls
-		 * the RandomizeableContainerBlockEntity version of setItem. Is there a way for setItem to ignore
-		 * block updates?
-		 *
-		 * Update: It's due to comparators that are adjacent to networked chests. The comparator triggers the
-		 * block update
-		 *
-		 * I'm just going to set this sync for now until a better solution can be found.
-		 */
+		private fun markItemsForConsumptionFromReferences(
+			references: Collection<ItemReference>,
+			amount: Int,
+			markedForRemoval: MutableMap<ItemReference, AtomicInteger>
+		): Int {
+			var remaining = amount
+
+			for (reference in references) {
+				if (remaining == 0) continue
+
+				if (markedForRemoval[reference] != null) continue // inventory slot was already marked; skip
+
+				val item = reference.get() ?: continue
+				val stackAmount = item.amount
+				val toRemove = minOf(stackAmount, remaining)
+
+				markedForRemoval[reference] = AtomicInteger(toRemove)
+				remaining -= toRemove
+			}
+
+			return remaining
+		}
+
 		fun consumeItemFromReferences(references: Collection<ItemReference>, amount: Int): Int {
 			var remaining = amount
 
@@ -520,6 +566,19 @@ class ShipFactoryPrintTask(
 		}
 	}
 
+	/**
+	 * Checks whether the required items to place a block are available across provided inventories or integrations.
+	 *
+	 * If available, marks the necessary items for consumption and updates remaining counts.
+	 * If partially or fully unavailable, attempts to fulfill remaining requirements via integrations
+	 * or records the missing amount in [missingMaterials].
+	 *
+	 * @param printPosition The coordinate where the block will be placed.
+	 * @param availableItems Aggregated map of items available in accessible inventories.
+	 * @param printItem The item representation corresponding to the block.
+	 * @param requiredAmount The quantity of the item needed for printing.
+	 * @return `true` if all required materials could be sourced and staged for consumption, `false` otherwise.
+	 */
 	private fun checkAvailableItems(
 		printPosition: BlockKey,
 		availableItems: Map<PrintItem, AvailableItemInformation>,
@@ -534,19 +593,23 @@ class ShipFactoryPrintTask(
 				return false
 			}
 
+		// When inventories hold less than the required amount, attempt partial fulfillment via integration
 		if (resourceInformation.amount.get() < requiredAmount) {
-			// the missing amount was being calculated incorrectly, resulting in duped items
 			val availableFromInventories = resourceInformation.amount.get()
 			val missing = requiredAmount - availableFromInventories
 
-			// Try and make a partial purchase with the missing amount
+			// Try to handle the deficit through integration transactions
 			if (!integration.any { it.canAddTransaction(printItem, printPosition, missing) }) {
 				markItemMissing(printItem, missing)
 				return false
 			} else {
 				resourceInformation.amount.addAndGet(-availableFromInventories)
 
-				val missingFromInventories = consumeItemFromReferences(resourceInformation.references, availableFromInventories)
+				val missingFromInventories = markItemsForConsumptionFromReferences(
+					resourceInformation.references,
+					availableFromInventories,
+					referencesMarkedForRemoval
+				)
 
 				if (missingFromInventories == 0) return true
 
@@ -555,8 +618,10 @@ class ShipFactoryPrintTask(
 			}
 		}
 
+		// Deduct the full amount from available stock
 		resourceInformation.amount.addAndGet(-requiredAmount)
 
+		// Reduce previously tracked missing count if materials have become available
 		if (missingMaterials.containsKey(printItem)) {
 			val atomic = missingMaterials[printItem]
 
@@ -565,9 +630,11 @@ class ShipFactoryPrintTask(
 			}
 		}
 
+		// Mark individual inventory references for item consumption
 		val references = resourceInformation.references
-		val missing = consumeItemFromReferences(references, requiredAmount)
+		val missing = markItemsForConsumptionFromReferences(references, requiredAmount, referencesMarkedForRemoval)
 
+		// If some items could not be marked from inventory references, attempt integration fallback
 		if (missing > 0) {
 			resourceInformation.amount.addAndGet(missing)
 

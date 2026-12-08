@@ -1,22 +1,21 @@
 package net.horizonsend.ion.server.features.custom.items.type.weapon.sword
 
-import net.horizonsend.ion.common.database.schema.nations.Nation
-import net.horizonsend.ion.common.utils.miscellaneous.randomInt
 import net.horizonsend.ion.server.IonServer
+import net.horizonsend.ion.server.configuration.ConfigurationFiles
 import net.horizonsend.ion.server.core.IonServerComponent
 import net.horizonsend.ion.server.core.registration.registries.CustomItemRegistry.Companion.customItem
-import net.horizonsend.ion.server.features.cache.PlayerCache
-import net.horizonsend.ion.server.features.custom.items.type.weapon.blaster.Blaster
-import net.horizonsend.ion.server.features.starship.control.signs.map.planetInRange
-import net.horizonsend.ion.server.features.world.IonWorld.Companion.hasFlag
-import net.horizonsend.ion.server.features.world.IonWorld.Companion.ion
-import net.horizonsend.ion.server.features.world.WorldFlag
+import net.horizonsend.ion.server.features.custom.items.type.weapon.sword.EnergySword.Companion.energySwordAttributes
+import net.horizonsend.ion.server.features.custom.items.type.weapon.sword.EnergySword.Companion.migrateSword
 import net.horizonsend.ion.server.miscellaneous.utils.Tasks
-import net.kyori.adventure.text.minimessage.MiniMessage
+import net.kyori.adventure.key.Key.key
+import net.kyori.adventure.sound.Sound
 import org.bukkit.Bukkit
+import org.bukkit.Material
+import org.bukkit.Material.SHIELD
+import org.bukkit.entity.LivingEntity
+import org.bukkit.entity.Player
 import org.bukkit.event.EventHandler
-import org.bukkit.event.entity.PlayerDeathEvent
-import kotlin.math.roundToInt
+import org.bukkit.event.entity.EntityDamageEvent
 
 object SwordListener : IonServerComponent() {
 	override fun onEnable() {
@@ -51,63 +50,22 @@ object SwordListener : IonServerComponent() {
 	}
 
 	@EventHandler
-	fun onDeath(event: PlayerDeathEvent) {
-		val victim = event.player
-		val killer = event.entity.killer ?: return
-		val customItem = killer.inventory.itemInMainHand.customItem ?: return
+	fun onPlayerDamage(event: EntityDamageEvent) {
 
-		if (customItem !is Blaster<*>) return
+		val damaged = event.entity
+		if (damaged !is Player) return
+		if (!damaged.isBlocking) return
+		if ((damaged as? LivingEntity)?.activeItem?.customItem is EnergySword ) return
+		if ((damaged as? LivingEntity)?.activeItem?.type != SHIELD) return
+		if (damaged.getCooldown(SHIELD) != 0) return
 
-		val arena: String = if (killer.world.hasFlag(WorldFlag.ARENA)) "<#555555>[<#ffff66>Arena<#555555>]<reset> " else ""
+		val velocity = damaged.velocity
+		Tasks.syncDelay(1) { damaged.velocity = velocity }
 
-		val blaster = customItem.displayName
-		val victimColor = if (victim.hasMetadata("NPC")) "<#FFFFFF>" else "<#" + Integer.toHexString((PlayerCache[victim].nationOid?.let { Nation.findById(it) }?.color ?: 16777215)) + ">"
-
-		val killerColor = "<#" + Integer.toHexString((PlayerCache[killer].nationOid?.let { Nation.findById(it) }?.color ?: 16777215)) + ">"
-
-		val distance = killer.location.distance(victim.location)
-		val verb = when(randomInt(0, 32)){
-			0-> "cut down"
-			1-> "kebabed"
-			2-> "stabbed"
-			3-> "sliced"
-			4-> "mauled"
-			5-> "slain"
-			6-> "pierced"
-			7-> "slashed"
-			8-> "clobbered"
-			9-> "poked"
-			10-> "felled"
-			11-> "wrecked"
-			12-> "cleaved"
-			13-> "discombobulated"
-			14-> "bamboozled"
-			15-> "clowned on"
-			16-> "diced"
-			17-> "skewered"
-			18-> "trashed"
-			19-> "whacked"
-			20-> "bested"
-			21-> "executed"
-			22-> "knocked out"
-			23-> "killed"
-			24-> "butchered"
-			25-> "carved"
-			26-> "vanquished"
-			27-> "dispatched"
-			28-> "gutted"
-			29-> "destroyed"
-			30-> "eliminated"
-			31-> "smoked"
-			32-> "neutralised"
-			else -> "deezed" //should never happen
-		}
-		val newMessage = MiniMessage.miniMessage()
-			.deserialize(
-				"$arena$victimColor${victim.name}<reset> was $verb by $killerColor${killer.name}<reset> from ${distance.roundToInt()} blocks away, using "
-			)
-			.append(blaster)
-
-		event.deathMessage(newMessage)
+		event.damage = 0.0
+		val balancing = ConfigurationFiles.pvpBalancing.get().meleeWeapons.energySwordBalancing
+		damaged.setCooldown(SHIELD, balancing.blockCooldownTime)
+		damaged.clearActiveItem()
+		damaged.setArrowsInBody(/* count = */ 0, /* fireEvent = */ false)
 	}
 }
